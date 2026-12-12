@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 class MainActivity:ComponentActivity(){override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState);setContent{ConvertScreen()}}}
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable fun ConvertScreen(){
  val groups=listOf("Longueur","Masse","Volume","Température","Vitesse","Données")
  val units=mapOf("Longueur" to listOf("m","km","cm","mm","mile","pied"),"Masse" to listOf("kg","g","mg","tonne","livre"),"Volume" to listOf("L","mL","m³","gallon US"),"Température" to listOf("°C","°F","K"),"Vitesse" to listOf("m/s","km/h","mph"),"Données" to listOf("octet","Ko","Mo","Go","To"))
