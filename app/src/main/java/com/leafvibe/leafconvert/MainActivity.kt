@@ -30,4 +30,3 @@ class MainActivity:ComponentActivity(){override fun onCreate(savedInstanceState:
  Text("Historique récent",style=MaterialTheme.typography.titleMedium);LazyColumn(verticalArrangement=Arrangement.spacedBy(5.dp)){items(history){Text(it,Modifier.padding(6.dp))}}
  TextButton(onClick={history=emptyList();prefs.edit().remove("history").apply()}){Text("Effacer l’historique")}
  }}}}
-}
