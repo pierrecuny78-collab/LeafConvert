@@ -21,7 +21,7 @@ class MainActivity:ComponentActivity(){override fun onCreate(savedInstanceState:
  fun convert():String{val x=value.replace(',','.').toDoubleOrNull()?:return "Valeur invalide";val y=if(group=="Température"){val c=when(from){"°F"->(x-32)*5/9;"K"->x-273.15;else->x};when(to){"°F"->c*9/5+32;"K"->c+273.15;else->c}}else x*factor(from)/factor(to);return String.format(Locale.FRANCE,"%.8g %s = %.8g %s",x,from,y,to)}
  MaterialTheme(colorScheme=lightColorScheme(primary=Color(0xFF28734A),secondary=Color(0xFF9A704B))){Scaffold(topBar={CenterAlignedTopAppBar(title={Text("LeafConvert")})}){p->Column(Modifier.fillMaxSize().padding(p).padding(16.dp),verticalArrangement=Arrangement.spacedBy(9.dp)){
  Text("Convertisseur universel",style=MaterialTheme.typography.headlineSmall)
- Text("Catégorie");Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){groups.forEach{FilterChip(selected=group==it,onClick={group=it;from=units[it]!!.first();to=units[it]!!.getOrElse(1){units[it]!!.first()};result=""},label={Text(it)})}}
+ Text("Catégorie");Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){groups.forEach{g->FilterChip(selected=group==g,onClick={group=g;from=units[g]!!.first();to=units[g]!!.getOrElse(1){units[g]!!.first()};result=""},label={Text(g)})}}
  Text("Unité de départ");Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){units[group]!!.forEach{FilterChip(selected=from==it,onClick={from=it;result=""},label={Text(it)})}}
  Text("Unité d’arrivée");Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){units[group]!!.forEach{FilterChip(selected=to==it,onClick={to=it;result=""},label={Text(it)})}}
  OutlinedTextField(value,{value=it;result=""},label={Text("Valeur")},modifier=Modifier.fillMaxWidth())
