@@ -12,6 +12,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -49,6 +51,10 @@ abstract class LeafBase : Activity() {
     protected val cardBg: Int get() = if (dark) Color.rgb(24, 36, 54) else Color.WHITE
     protected val ink: Int get() = if (dark) Color.WHITE else Color.rgb(24, 34, 28)
     protected val muted: Int get() = if (dark) Color.rgb(178, 192, 208) else Color.rgb(92, 108, 98)
+    /** Mode calme : aucune animation. Le mode sûr l'implique. */
+    protected val calm: Boolean get() = prefs.getBoolean("ui_calm", false) || prefs.getBoolean("ui_safe", false)
+    /** Densité compacte : cartes plus serrées, plus de contenu visible d'un coup. */
+    protected val compact: Boolean get() = prefs.getBoolean("ui_compact", false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,8 +124,8 @@ abstract class LeafBase : Activity() {
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(cardBg, 18)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(5), 0, dp(5)) }
+            setPadding(dp(16), dp(if (compact) 8 else 12), dp(16), dp(if (compact) 8 else 12))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(if (compact) 3 else 5), 0, dp(if (compact) 3 else 5)) }
             build()
         }
 
@@ -146,6 +152,31 @@ abstract class LeafBase : Activity() {
         })
     }
 
+    private val debounceHandler = Handler(Looper.getMainLooper())
+    private var debounceToken: Runnable? = null
+    /** Comme onTextChanged, mais attend une courte pause de frappe (fluidité). */
+    protected fun onTextChangedDebounced(field: EditText, delayMs: Long = 180, action: (String) -> Unit) {
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                debounceToken?.let { debounceHandler.removeCallbacks(it) }
+                val text = s?.toString() ?: ""
+                val token = Runnable { action(text) }
+                debounceToken = token
+                debounceHandler.postDelayed(token, delayMs)
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+    }
+
+    /** Travail lourd hors du fil d'affichage, résultat revenu sur l'écran. */
+    protected fun <T> runBackground(work: () -> T, done: (T) -> Unit) {
+        Thread {
+            val result = try { work() } catch (_: Exception) { null }
+            if (result != null) runOnUiThread { if (!isFinishing && !isDestroyed) done(result) }
+        }.start()
+    }
+
     /** Écran racine : en-tête + zone défilante. Tout le contenu est visible dès l'entrée. */
     protected fun screen(subtitle: String, build: LinearLayout.() -> Unit) {
         val root = LinearLayout(this).apply {
@@ -159,6 +190,10 @@ abstract class LeafBase : Activity() {
         content.addView(tv("$appTitle · $versionLabel · données 100 % locales, aucun compte", 11f, false, muted).apply { gravity = Gravity.CENTER })
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+        if (!calm) {
+            root.alpha = 0f; root.translationY = dp(10).toFloat()
+            root.animate().alpha(1f).translationY(0f).setDuration(180).start()
+        }
     }
 
     protected fun section(container: LinearLayout, title: String) {
@@ -273,6 +308,13 @@ abstract class LeafBase : Activity() {
                 prefs.edit().putBoolean("ui_safe", !safe).apply(); rebuild()
             })
             addView(tv("Le mode sûr coupe les effets et garde l'écran simple si quelque chose se ferme.", 12f, false, muted))
+            val calmOn = prefs.getBoolean("ui_calm", false)
+            addView(wideBtn(if (calmOn) "🍃 Mode calme : activé, aucune animation (toucher pour désactiver)" else "🍃 Mode calme : désactivé (animations légères)") {
+                prefs.edit().putBoolean("ui_calm", !calmOn).apply(); rebuild()
+            })
+            addView(wideBtn(if (compact) "▦ Densité compacte : activée (plus de contenu visible)" else "▦ Densité compacte : désactivée") {
+                prefs.edit().putBoolean("ui_compact", !compact).apply(); rebuild()
+            })
         })
         container.addView(card {
             addView(tv("🩺 Journal de crash", 16f, true))
@@ -335,6 +377,17 @@ fun fmtNum(value: Double): String {
 fun parseNum(text: String): Double? =
     text.trim().replace(" ", "").replace("\u202F", "").replace(',', '.').toDoubleOrNull()
 
+/** Minuscules sans accents : « geometrie » trouve « Géométrie ». */
+fun normalizeText(text: String): String =
+    java.text.Normalizer.normalize(text.lowercase(Locale.FRANCE), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{Mn}+"), "")
+
+fun matchesQuery(haystack: String, query: String): Boolean {
+    if (query.isBlank()) return true
+    val hay = normalizeText(haystack)
+    return normalizeText(query).split(Regex("\\s+")).filter { it.isNotBlank() }.all { hay.contains(it) }
+}
+
 data class UnitDef(val name: String, val factor: Double)
 data class CategoryDef(val name: String, val icon: String, val units: List<UnitDef>)
 
@@ -343,42 +396,97 @@ val CATEGORIES = listOf(
         UnitDef("mm", 0.001), UnitDef("cm", 0.01), UnitDef("m", 1.0), UnitDef("km", 1000.0),
         UnitDef("pouce", 0.0254), UnitDef("pied", 0.3048), UnitDef("yard", 0.9144),
         UnitDef("mile", 1609.344), UnitDef("mile nautique", 1852.0),
-        UnitDef("unité astronomique", 1.495978707e11), UnitDef("année-lumière", 9.4607304725808e15))),
+        UnitDef("unité astronomique", 1.495978707e11), UnitDef("année-lumière", 9.4607304725808e15),
+        UnitDef("dm", 0.1), UnitDef("µm", 0.000001), UnitDef("parsec", 3.08567758149137e16))),
     CategoryDef("Masse", "⚖", listOf(
         UnitDef("mg", 0.000001), UnitDef("g", 0.001), UnitDef("kg", 1.0), UnitDef("tonne", 1000.0),
-        UnitDef("once", 0.028349523125), UnitDef("livre", 0.45359237), UnitDef("stone", 6.35029318))),
+        UnitDef("once", 0.028349523125), UnitDef("livre", 0.45359237), UnitDef("stone", 6.35029318),
+        UnitDef("quintal", 100.0), UnitDef("carat", 0.0002))),
     CategoryDef("Volume", "🧪", listOf(
         UnitDef("mL", 0.001), UnitDef("cL", 0.01), UnitDef("L", 1.0), UnitDef("m³", 1000.0),
         UnitDef("gallon US", 3.785411784), UnitDef("gallon UK", 4.54609), UnitDef("pinte US", 0.473176473),
-        UnitDef("tasse", 0.2365882365), UnitDef("cuillère à soupe", 0.0147867648), UnitDef("cuillère à café", 0.00492892159))),
+        UnitDef("tasse", 0.2365882365), UnitDef("cuillère à soupe", 0.0147867648), UnitDef("cuillère à café", 0.00492892159),
+        UnitDef("cm³", 0.001), UnitDef("dm³", 1.0), UnitDef("once liquide US", 0.0295735295625))),
     CategoryDef("Température", "🌡", listOf(UnitDef("°C", 1.0), UnitDef("°F", 1.0), UnitDef("K", 1.0), UnitDef("°Rankine", 1.0))),
     CategoryDef("Vitesse", "🚀", listOf(
         UnitDef("m/s", 1.0), UnitDef("km/h", 1.0 / 3.6), UnitDef("mph", 0.44704),
-        UnitDef("nœud", 0.514444444), UnitDef("Mach (approx.)", 343.0))),
+        UnitDef("nœud", 0.514444444), UnitDef("Mach (approx.)", 343.0),
+        UnitDef("cm/s", 0.01), UnitDef("pied/s", 0.3048))),
     CategoryDef("Données", "💾", listOf(
         UnitDef("bit", 0.125), UnitDef("octet", 1.0), UnitDef("Ko", 1024.0), UnitDef("Mo", 1048576.0),
         UnitDef("Go", 1073741824.0), UnitDef("To", 1099511627776.0), UnitDef("Po", 1125899906842624.0),
-        UnitDef("ko décimal", 1000.0), UnitDef("Mo décimal", 1000000.0), UnitDef("Go décimal", 1000000000.0))),
+        UnitDef("ko décimal", 1000.0), UnitDef("Mo décimal", 1000000.0), UnitDef("Go décimal", 1000000000.0),
+        UnitDef("Eo", 1152921504606846976.0))),
     CategoryDef("Surface", "⬛", listOf(
         UnitDef("cm²", 0.0001), UnitDef("m²", 1.0), UnitDef("are", 100.0), UnitDef("hectare", 10000.0),
-        UnitDef("km²", 1000000.0), UnitDef("acre", 4046.8564224), UnitDef("pied²", 0.09290304))),
+        UnitDef("km²", 1000000.0), UnitDef("acre", 4046.8564224), UnitDef("pied²", 0.09290304),
+        UnitDef("mm²", 0.000001), UnitDef("pouce²", 0.00064516), UnitDef("mile²", 2589988.110336))),
     CategoryDef("Temps", "⏱", listOf(
         UnitDef("ms", 0.001), UnitDef("s", 1.0), UnitDef("min", 60.0), UnitDef("h", 3600.0),
-        UnitDef("jour", 86400.0), UnitDef("semaine", 604800.0), UnitDef("année (365,25 j)", 31557600.0))),
+        UnitDef("jour", 86400.0), UnitDef("semaine", 604800.0), UnitDef("année (365,25 j)", 31557600.0),
+        UnitDef("µs", 0.000001), UnitDef("mois (moyen)", 2629746.0), UnitDef("siècle", 3155760000.0))),
     CategoryDef("Énergie", "🔋", listOf(
         UnitDef("J", 1.0), UnitDef("kJ", 1000.0), UnitDef("cal", 4.184), UnitDef("kcal", 4184.0),
-        UnitDef("Wh", 3600.0), UnitDef("kWh", 3600000.0), UnitDef("BTU", 1055.05585))),
+        UnitDef("Wh", 3600.0), UnitDef("kWh", 3600000.0), UnitDef("BTU", 1055.05585),
+        UnitDef("MJ", 1000000.0), UnitDef("eV", 1.602176634e-19), UnitDef("thermie", 4186800.0))),
     CategoryDef("Puissance", "⚡", listOf(
-        UnitDef("W", 1.0), UnitDef("kW", 1000.0), UnitDef("cheval (ch)", 735.49875), UnitDef("horsepower (hp)", 745.699872))),
+        UnitDef("W", 1.0), UnitDef("kW", 1000.0), UnitDef("cheval (ch)", 735.49875), UnitDef("horsepower (hp)", 745.699872),
+        UnitDef("mW", 0.001), UnitDef("MW", 1000000.0), UnitDef("GW", 1000000000.0))),
     CategoryDef("Pression", "🎈", listOf(
         UnitDef("Pa", 1.0), UnitDef("hPa", 100.0), UnitDef("bar", 100000.0), UnitDef("atm", 101325.0),
-        UnitDef("psi", 6894.75729), UnitDef("mmHg", 133.322387))),
+        UnitDef("psi", 6894.75729), UnitDef("mmHg", 133.322387),
+        UnitDef("kPa", 1000.0), UnitDef("MPa", 1000000.0), UnitDef("Torr", 133.322368))),
     CategoryDef("Angle", "📐", listOf(
         UnitDef("degré", 1.0), UnitDef("radian", 57.29577951308232), UnitDef("grade", 0.9),
         UnitDef("tour", 360.0), UnitDef("minute d'arc", 1.0 / 60), UnitDef("seconde d'arc", 1.0 / 3600))),
     CategoryDef("Consommation", "⛽", listOf(
-        UnitDef("L/100 km", 1.0), UnitDef("km/L", 1.0), UnitDef("mpg US", 1.0), UnitDef("mpg UK", 1.0)))
+        UnitDef("L/100 km", 1.0), UnitDef("km/L", 1.0), UnitDef("mpg US", 1.0), UnitDef("mpg UK", 1.0))),
+    CategoryDef("Force", "💪", listOf(
+        UnitDef("N", 1.0), UnitDef("kN", 1000.0), UnitDef("kgf", 9.80665),
+        UnitDef("lbf", 4.4482216152605), UnitDef("dyne", 0.00001))),
+    CategoryDef("Couple", "🔩", listOf(
+        UnitDef("N·m", 1.0), UnitDef("kgf·m", 9.80665), UnitDef("lbf·ft", 1.3558179483314),
+        UnitDef("lbf·in", 0.1129848290276167))),
+    CategoryDef("Débit", "🚰", listOf(
+        UnitDef("L/s", 1.0), UnitDef("L/min", 1.0 / 60), UnitDef("m³/h", 1000.0 / 3600),
+        UnitDef("m³/s", 1000.0), UnitDef("gallon/min US", 3.785411784 / 60))),
+    CategoryDef("Fréquence", "📻", listOf(
+        UnitDef("Hz", 1.0), UnitDef("kHz", 1000.0), UnitDef("MHz", 1000000.0),
+        UnitDef("GHz", 1000000000.0), UnitDef("tour/min", 1.0 / 60), UnitDef("rad/s", 0.15915494309189535))),
+    CategoryDef("Densité", "🧱", listOf(
+        UnitDef("kg/m³", 1.0), UnitDef("g/cm³", 1000.0), UnitDef("kg/L", 1000.0),
+        UnitDef("lb/pied³", 16.01846337396014))),
+    CategoryDef("Éclairement", "💡", listOf(
+        UnitDef("lux", 1.0), UnitDef("foot-candle", 10.763910416709722), UnitDef("phot", 10000.0)))
 )
+
+/** Outils de formats : id stable + libellé affiché. */
+val TOOLS = listOf(
+    "bases" to "🔢 Bases (binaire, hexa…)",
+    "romain" to "🏛 Chiffres romains",
+    "morse" to "📡 Code Morse",
+    "base64" to "🧬 Base64",
+    "couleur" to "🎨 Couleur HEX / RGB / HSL",
+    "date" to "🕰 Date ↔ timestamp Unix",
+    "coord" to "🧭 Coordonnées degrés / DMS",
+    "fraction" to "🍕 Fraction / décimal / %",
+    "texte" to "🔤 Texte & codes Unicode",
+    "pointure" to "👟 Pointures chaussures",
+    "pourcentage" to "％ Pourcentages & variations",
+    "echelle" to "🗺 Échelle de carte / maquette",
+    "fuseaux" to "🌍 Fuseaux horaires",
+    "cesar" to "🔐 Chiffre de César / ROT13",
+    "url" to "🔗 Encodage URL",
+    "json" to "🧾 JSON : formater & vérifier"
+)
+
+fun caesar(text: String, shift: Int): String = text.map { ch ->
+    when {
+        ch in 'A'..'Z' -> 'A' + (ch - 'A' + shift % 26 + 26) % 26
+        ch in 'a'..'z' -> 'a' + (ch - 'a' + shift % 26 + 26) % 26
+        else -> ch
+    }
+}.joinToString("")
 
 /** Conversion pure, testable hors Android. */
 fun convertValue(category: String, from: String, to: String, x: Double): Double? {
@@ -472,7 +580,7 @@ fun gcd(a: Long, b: Long): Long = if (b == 0L) kotlin.math.abs(a) else gcd(b, a 
 class MainActivity : LeafBase() {
     override val prefsName = "leafconvert"
     override val appTitle = "LeafConvert"
-    override val versionLabel = "version 0.2.0"
+    override val versionLabel = "version 0.3.0"
     override val defaultAccent = Color.rgb(45, 212, 191)
 
     private var category = "Longueur"
@@ -480,6 +588,7 @@ class MainActivity : LeafBase() {
     private var toUnit = "km"
     private var valueText = "1000"
     private var query = ""
+    private var histShown = 20
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -494,6 +603,7 @@ class MainActivity : LeafBase() {
     }
 
     private fun favorites(): MutableList<String> = stringListPref("favorites_v2")
+    private fun toolRecents(): MutableList<String> = stringListPref("tool_recents_v3")
     private fun history(): MutableList<String> {
         val current = stringListPref("history_v2")
         return (current + legacyHistory().filter { it !in current }).toMutableList()
@@ -507,7 +617,7 @@ class MainActivity : LeafBase() {
         backAction = null
         val cat = CATEGORIES.first { it.name == category }
         screen("Convertisseur universel : unités et formats, tout est visible dès l'entrée. Distinct de LeafStats : ici, seulement convertir.") {
-            addView(tv("${CATEGORIES.size} catégories d'unités · ${CATEGORIES.sumOf { it.units.size }} unités · 8 outils de formats · ${history().size} conversion(s) en historique", 13f, true, accent))
+            addView(tv("${CATEGORIES.size} catégories d'unités · ${CATEGORIES.sumOf { it.units.size }} unités · ${TOOLS.size} outils de formats · ${history().size} conversion(s) en historique", 13f, true, accent))
             val search = input("🔎 Rechercher une unité (ex. mile, kcal, hectare)…", query)
             addView(search)
             val searchBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
@@ -515,11 +625,11 @@ class MainActivity : LeafBase() {
             fun refreshSearch() {
                 searchBox.removeAllViews()
                 if (query.isBlank()) return
-                val q = query.lowercase(Locale.FRANCE)
                 var found = 0
                 CATEGORIES.forEach { c ->
-                    c.units.filter { it.name.lowercase(Locale.FRANCE).contains(q) || c.name.lowercase(Locale.FRANCE).contains(q) }
+                    c.units.filter { matchesQuery(it.name + " " + c.name, query) }
                         .forEach { unit ->
+                            if (found >= 30) return@forEach
                             found++
                             searchBox.addView(btn("${c.icon} ${unit.name} · ${c.name}") {
                                 category = c.name; fromUnit = unit.name
@@ -530,7 +640,7 @@ class MainActivity : LeafBase() {
                 }
                 if (found == 0) searchBox.addView(tv("Aucune unité trouvée pour « $query ».", 13f, false, muted))
             }
-            onTextChanged(search) { query = it; refreshSearch() }
+            onTextChangedDebounced(search) { query = it; refreshSearch() }
             refreshSearch()
             addView(chipRow(CATEGORIES.map { "${it.icon} ${it.name}" }, "${cat.icon} ${cat.name}") { picked ->
                 val name = picked.substringAfter(" ")
@@ -543,11 +653,17 @@ class MainActivity : LeafBase() {
                 addView(tv("${cat.icon} $category", 19f, true))
                 val value = input("Valeur à convertir", valueText, numeric = true)
                 addView(value)
+                addView(chipRow(listOf("1", "10", "100", "1000", "0,5", "42"), "") { picked ->
+                    value.setText(picked); valueText = picked
+                })
                 addView(tv("Unité de départ", 13f, true, accent))
                 addView(chipRow(cat.units.map { it.name }, fromUnit) { fromUnit = it; valueText = value.text.toString(); persistSelection(); showHome() })
-                addView(btn("⇄ Inverser départ / arrivée") {
+                addView(btn("⇄ Inverser (le résultat devient la valeur)") {
+                    val x = parseNum(value.text.toString())
+                    val y = if (x != null) convertValue(category, fromUnit, toUnit, x) else null
                     val tmp = fromUnit; fromUnit = toUnit; toUnit = tmp
-                    valueText = value.text.toString(); persistSelection(); showHome()
+                    valueText = if (y != null) fmtNum(y).replace(" ", "").replace("\u202F", "") else value.text.toString()
+                    persistSelection(); showHome()
                 })
                 addView(tv("Unité d'arrivée", 13f, true, accent))
                 addView(chipRow(cat.units.map { it.name }, toUnit) { toUnit = it; valueText = value.text.toString(); persistSelection(); showHome() })
@@ -585,11 +701,16 @@ class MainActivity : LeafBase() {
                     if (save) {
                         val hist = history(); hist.remove(text); hist.add(0, text)
                         saveStringListPref("history_v2", hist.take(100))
+                        val structured = stringListPref("history_struct_v3")
+                        val entry = "$category|$fromUnit|$toUnit|${valueText.trim()}"
+                        structured.remove(entry); structured.add(0, entry)
+                        saveStringListPref("history_struct_v3", structured.take(100))
                     }
                 }
-                addView(wideBtn("🔄 Convertir", true) { compute(true) })
+                addView(wideBtn("🔄 Convertir et enregistrer", true) { compute(true) })
                 addView(resultBox)
                 compute(false)
+                onTextChangedDebounced(value, 200) { compute(false) }
             })
             val favs = favorites()
             if (favs.isNotEmpty()) {
@@ -606,30 +727,59 @@ class MainActivity : LeafBase() {
                     }
                 })
             }
-            section(this, "🧰 FORMATS & CODES")
+            section(this, "🧰 FORMATS & CODES (${TOOLS.size} outils)")
+            val recentTools = toolRecents().mapNotNull { id -> TOOLS.firstOrNull { it.first == id } }
+            if (recentTools.isNotEmpty()) {
+                addView(tv("🕘 Outils récents", 12f, true, accent))
+                addView(chipRow(recentTools.map { it.second }, "") { picked ->
+                    TOOLS.firstOrNull { it.second == picked }?.let { showTool(it.first) }
+                })
+            }
             addView(card {
-                addView(tv("Bases, chiffres romains, Morse, Base64, couleurs, dates, coordonnées, fractions, texte et pointures.", 14f))
-                val tools = listOf(
-                    "🔢 Bases (binaire, hexa…)" to "bases",
-                    "🏛 Chiffres romains" to "romain",
-                    "📡 Code Morse" to "morse",
-                    "🧬 Base64" to "base64",
-                    "🎨 Couleur HEX / RGB / HSL" to "couleur",
-                    "🕰 Date ↔ timestamp Unix" to "date",
-                    "🧭 Coordonnées degrés / DMS" to "coord",
-                    "🍕 Fraction / décimal / %" to "fraction",
-                    "🔤 Texte & codes Unicode" to "texte",
-                    "👟 Pointures chaussures" to "pointure"
-                )
-                tools.forEach { (label, id) -> addView(wideBtn(label) { showTool(id) }) }
+                addView(wideBtn("🎲 Outil au hasard", true) { showTool(TOOLS.random().first) })
+                TOOLS.forEach { (id, label) -> addView(wideBtn(label) { showTool(id) }) }
             })
             section(this, "🕘 HISTORIQUE")
+            val histSearch = input("🔎 Rechercher dans l'historique…")
+            addView(histSearch)
+            val histBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            addView(histBox)
+            fun refreshHistory(q: String) {
+                histBox.removeAllViews()
+                val structured = stringListPref("history_struct_v3")
+                val hist = history().filter { matchesQuery(it, q) }
+                if (hist.isEmpty()) histBox.addView(tv("Aucune conversion correspondante pour le moment.", 14f, false, muted))
+                hist.take(histShown).forEach { entry ->
+                    histBox.addView(card {
+                        addView(tv(entry, 13f))
+                        val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                        row.addView(btn("Copier") { copyText(entry) })
+                        val match = structured.firstOrNull { s ->
+                            val parts = s.split("|")
+                            parts.size == 4 && entry.startsWith(parts[3].replace('.', ',').trimStart('0').ifBlank { "0" }.take(4))
+                        }
+                        if (match != null) row.addView(btn("↩ Recharger") {
+                            val parts = match.split("|")
+                            category = parts[0]; fromUnit = parts[1]; toUnit = parts[2]; valueText = parts[3]
+                            persistSelection(); showHome()
+                        })
+                        row.addView(btn("🗑") {
+                            val updated = history(); updated.remove(entry)
+                            saveStringListPref("history_v2", updated)
+                            prefs.edit().remove("history").apply()
+                            refreshHistory(q)
+                        })
+                        addView(row)
+                    })
+                }
+                if (hist.size > histShown) histBox.addView(wideBtn("⬇ Afficher plus (${hist.size - histShown} restantes)", true) {
+                    histShown += 20; refreshHistory(q)
+                })
+            }
+            onTextChangedDebounced(histSearch) { histShown = 20; refreshHistory(it) }
+            refreshHistory("")
             addView(card {
                 val hist = history()
-                if (hist.isEmpty()) addView(tv("Aucune conversion enregistrée pour le moment.", 14f, false, muted))
-                hist.take(30).forEach { entry ->
-                    addView(tv("• $entry", 13f))
-                }
                 val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
                 row.addView(btn("⬇ Exporter JSON") { exportJson("LeafConvert-sauvegarde.json", exportData()) })
                 row.addView(btn("⬆ Importer JSON") { importJson { text -> importData(text) } })
@@ -653,6 +803,8 @@ class MainActivity : LeafBase() {
     }
 
     private fun showTool(id: String) {
+        val recents = toolRecents(); recents.remove(id); recents.add(0, id)
+        saveStringListPref("tool_recents_v3", recents.take(6))
         when (id) {
             "bases" -> toolScreen("Bases numériques") {
                 var base = 10
@@ -857,14 +1009,139 @@ class MainActivity : LeafBase() {
                 })
                 addView(result)
             }
+            "pourcentage" -> toolScreen("Pourcentages & variations") {
+                val a = input("Première valeur (ex. prix de départ)", "80", numeric = true)
+                val b = input("Deuxième valeur (ex. prix d'arrivée) ou pourcentage", "100", numeric = true)
+                addView(a); addView(b)
+                val result = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                addView(wideBtn("Calculer", true) {
+                    result.removeAllViews()
+                    val x = parseNum(a.text.toString()); val y = parseNum(b.text.toString())
+                    if (x == null || y == null || x == 0.0) {
+                        result.addView(tv("⚠ Deux nombres, le premier non nul.", 15f, true)); return@wideBtn
+                    }
+                    result.addView(card {
+                        addView(tv("${fmtNum(y)} % de ${fmtNum(x)} = ${fmtNum(x * y / 100)}", 16f, true, accent))
+                        addView(tv("De ${fmtNum(x)} à ${fmtNum(y)} : ${if (y >= x) "+" else ""}${fmtNum((y - x) / x * 100)} %", 15f))
+                        addView(tv("${fmtNum(x)} augmenté de ${fmtNum(y)} % = ${fmtNum(x * (1 + y / 100))}", 15f))
+                        addView(tv("${fmtNum(x)} diminué de ${fmtNum(y)} % = ${fmtNum(x * (1 - y / 100))}", 15f))
+                    })
+                })
+                addView(result)
+            }
+            "echelle" -> toolScreen("Échelle de carte / maquette") {
+                val scale = input("Échelle 1 : … (ex. 25000 pour une carte, 87 pour un train HO)", "25000", numeric = true)
+                val measured = input("Mesure sur la carte / maquette (cm)", "4", numeric = true)
+                addView(scale); addView(measured)
+                val result = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                addView(wideBtn("Convertir", true) {
+                    result.removeAllViews()
+                    val e = parseNum(scale.text.toString()); val m = parseNum(measured.text.toString())
+                    if (e == null || m == null || e <= 0) {
+                        result.addView(tv("⚠ Échelle positive et mesure en cm.", 15f, true)); return@wideBtn
+                    }
+                    val realCm = m * e
+                    result.addView(card {
+                        addView(tv("${fmtNum(m)} cm à l'échelle 1:${fmtNum(e)} = ${fmtNum(realCm)} cm réels", 16f, true, accent))
+                        addView(tv("= ${fmtNum(realCm / 100)} m · ${fmtNum(realCm / 100000)} km", 15f))
+                        addView(tv("À l'inverse, 1 km réel mesure ${fmtNum(100000 / e)} cm sur la carte.", 13f, false, muted))
+                    })
+                })
+                addView(result)
+            }
+            "fuseaux" -> toolScreen("Fuseaux horaires") {
+                addView(tv("Heure actuelle dans les grandes zones (heure du téléphone comme référence).", 13f, false, muted))
+                val zones = listOf("Europe/Paris", "Europe/London", "America/New_York", "America/Los_Angeles",
+                    "Asia/Tokyo", "Australia/Sydney", "Africa/Casablanca", "America/Sao_Paulo", "Asia/Dubai", "Pacific/Auckland")
+                val format = SimpleDateFormat("HH:mm · EEEE d MMM", Locale.FRANCE)
+                addView(card {
+                    zones.forEach { zone ->
+                        format.timeZone = java.util.TimeZone.getTimeZone(zone)
+                        addView(tv("${zone.substringAfter("/").replace("_", " ")} : ${format.format(Date())}", 15f, zone == "Europe/Paris"))
+                    }
+                })
+                addView(wideBtn("↻ Actualiser", true) { showTool("fuseaux") })
+            }
+            "cesar" -> toolScreen("Chiffre de César / ROT13") {
+                val field = input("Texte à coder ou décoder", "Leaf", multi = true)
+                addView(field)
+                var shift = 13
+                val shiftBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                fun drawShift() {
+                    shiftBox.removeAllViews()
+                    shiftBox.addView(tv("Décalage : $shift (13 = ROT13)", 13f, true, accent))
+                    shiftBox.addView(chipRow(listOf("1", "3", "7", "13", "25"), shift.toString()) { shift = it.toInt(); drawShift() })
+                }
+                drawShift(); addView(shiftBox)
+                val result = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                row.addView(btn("Coder →", true) {
+                    result.removeAllViews()
+                    val out = caesar(field.text.toString(), shift)
+                    result.addView(card { addView(tv(out, 16f, true, accent)); addView(btn("Copier") { copyText(out) }) })
+                })
+                row.addView(btn("Décoder ←") {
+                    result.removeAllViews()
+                    val out = caesar(field.text.toString(), -shift)
+                    result.addView(card { addView(tv(out, 16f, true, accent)); addView(btn("Copier") { copyText(out) }) })
+                })
+                addView(row); addView(result)
+                addView(tv("Seules les lettres A-Z sont décalées ; accents et chiffres restent tels quels.", 12f, false, muted))
+            }
+            "url" -> toolScreen("Encodage URL") {
+                val field = input("Texte ou URL encodée", "café leaf", multi = true)
+                addView(field)
+                val result = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                row.addView(btn("Encoder", true) {
+                    result.removeAllViews()
+                    val out = java.net.URLEncoder.encode(field.text.toString(), "UTF-8").replace("+", "%20")
+                    result.addView(card { addView(tv(out, 15f, true, accent)); addView(btn("Copier") { copyText(out) }) })
+                })
+                row.addView(btn("Décoder") {
+                    result.removeAllViews()
+                    val out = try { java.net.URLDecoder.decode(field.text.toString(), "UTF-8") }
+                        catch (_: Exception) { "⚠ Encodage URL invalide." }
+                    result.addView(card { addView(tv(out, 15f, true, accent)); addView(btn("Copier") { copyText(out) }) })
+                })
+                addView(row); addView(result)
+            }
+            "json" -> toolScreen("JSON : formater & vérifier") {
+                val field = input("Colle ton JSON ici", "{\"leaf\": true}", multi = true)
+                addView(field)
+                val result = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                addView(wideBtn("Formater et vérifier", true) {
+                    result.removeAllViews()
+                    val text = field.text.toString().trim()
+                    val formatted = try {
+                        when {
+                            text.startsWith("{") -> JSONObject(text).toString(2)
+                            text.startsWith("[") -> JSONArray(text).toString(2)
+                            else -> null
+                        }
+                    } catch (_: Exception) { null }
+                    if (formatted == null) {
+                        result.addView(tv("⚠ JSON invalide : vérifie les accolades, crochets et guillemets.", 15f, true))
+                    } else {
+                        result.addView(card {
+                            addView(tv("✅ JSON valide · ${formatted.length} caractères", 15f, true, accent))
+                            addView(tv(formatted.take(4000), 12f).apply { typeface = Typeface.MONOSPACE })
+                            addView(btn("Copier le JSON formaté") { copyText(formatted) })
+                        })
+                    }
+                })
+                addView(result)
+            }
         }
     }
 
     private fun exportData(): String {
         val root = JSONObject()
-        root.put("app", "LeafConvert").put("version", 2)
+        root.put("app", "LeafConvert").put("version", 3)
         root.put("history", JSONArray(history()))
         root.put("favorites", JSONArray(favorites()))
+        root.put("history_struct", JSONArray(stringListPref("history_struct_v3")))
+        root.put("tool_recents", JSONArray(toolRecents()))
         return root.toString(2)
     }
 
@@ -886,6 +1163,13 @@ class MainActivity : LeafBase() {
                 if (pair.isNotBlank() && pair !in favs) favs.add(pair)
             }
             saveStringListPref("favorites_v2", favs)
+            val structured = stringListPref("history_struct_v3")
+            val importedStruct = root.optJSONArray("history_struct") ?: JSONArray()
+            for (i in 0 until importedStruct.length()) {
+                val entry = importedStruct.optString(i)
+                if (entry.isNotBlank() && entry !in structured) structured.add(entry)
+            }
+            saveStringListPref("history_struct_v3", structured.take(100))
             toast("$added conversion(s) importée(s), sans écraser ton historique.")
             showHome()
         } catch (_: Exception) { toast("Fichier JSON non reconnu pour LeafConvert.") }
